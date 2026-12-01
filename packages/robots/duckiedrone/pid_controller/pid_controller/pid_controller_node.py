@@ -25,9 +25,11 @@ while hovering and one at a time: a sideways nudge sets the speed
 target to a pulse (NUDGE_RAMP up to NUDGE_V, NUDGE_CRUISE, NUDGE_RAMP
 down, about 15 cm) in the body frame, so the nose keeps its heading,
 and the velocity integrators do not learn during it; a height nudge
-moves the hover height by NUDGE_DH inside NUDGE_H_MIN to NUDGE_H_MAX.
-The next nudge is accepted NUDGE_SETTLE after the move ends. The
-answer gives the busy time.
+moves the hover height by NUDGE_DH inside NUDGE_H_MIN to NUDGE_H_MAX,
+and at least NUDGE_DH under max_height.
+The next nudge is accepted NUDGE_SETTLE after the move ends (for a
+height nudge, once the setpoint has arrived). A sideways nudge needs a
+fresh flow speed. The answer gives the busy time.
 
 Failsafes:
 - PX4 leaves OFFBOARD, terminates or disarms: thrust 0, phase idle.
@@ -191,6 +193,7 @@ class PIDControllerNode(Node):
         self.cap_since = None
         self.nudge = None
         self.nudge_until = 0.0
+        self.climbed = False
         self.t0 = time.monotonic()
 
         sensor = qos_profile_sensor_data
@@ -343,7 +346,7 @@ class PIDControllerNode(Node):
                 None,
             )
             self.phase, self.target = "fly", self.hover
-            self.nudge = None
+            self.nudge, self.climbed = None, False
             self.nudge_until = (
                 time.monotonic() + (self.target - self.h) / CLIMB_RATE
             )
@@ -405,13 +408,16 @@ class PIDControllerNode(Node):
         now = time.monotonic()
         if self.phase != "fly":
             return False, "not hovering: nudge only in the air"
+        if abs(self.sp - self.target) > SP_EPS:
+            return False, f"busy: still moving to {self.target:.2f} m"
         if now < self.nudge_until + NUDGE_SETTLE:
             wait = self.nudge_until + NUDGE_SETTLE - now
             return False, f"busy: next nudge in {wait:.1f} s"
         if d in ("up", "down"):
             dh = NUDGE_DH if d == "up" else -NUDGE_DH
             t = round(self.target + dh, 2)
-            if dh > 0 and t > NUDGE_H_MAX + SP_EPS:
+            top = min(NUDGE_H_MAX, self.h_max - NUDGE_DH)
+            if dh > 0 and t > top + SP_EPS:
                 return False, f"top: holding {self.target:.2f} m"
             if dh < 0 and t < NUDGE_H_MIN - SP_EPS:
                 return False, f"bottom: holding {self.target:.2f} m"
@@ -421,6 +427,8 @@ class PIDControllerNode(Node):
             return True, f"nudge {d} to {t:.2f} m, {busy:.1f} s"
         if self.xy_mode != "on":
             return False, "velocity control is off"
+        if self.v is None or now - self.v_t >= FLOW_STALE:
+            return False, "no flow: speed over the floor unknown"
         self.nudge = (now, NUDGE_DIR[d])
         self.nudge_until = now + NUDGE_T
         dist = NUDGE_V * (NUDGE_RAMP + NUDGE_CRUISE)
@@ -489,6 +497,17 @@ class PIDControllerNode(Node):
             roll, pitch = 0.0, 0.0
         self.publish(roll, pitch)
 
+    def ramp_setpoint(self, now: float, step: float) -> None:
+        """Walk the setpoint one step to the target; note arrival."""
+        moving = abs(self.sp - self.target) > SP_EPS
+        if self.sp < self.target:
+            self.sp = min(self.target, self.sp + step)
+        else:
+            self.sp = max(self.target, self.sp - step)
+        if moving and abs(self.sp - self.target) <= SP_EPS:
+            self.climbed = True
+            self.nudge_until = max(self.nudge_until, now)
+
     def altitude(self, now: float) -> float:
         """Thrust the height loop asks for."""
         if self.phase == "failsafe":
@@ -499,10 +518,7 @@ class PIDControllerNode(Node):
             return 0.0
         step = CLIMB_RATE / RATE
         if self.phase == "fly":
-            if self.sp < self.target:
-                self.sp = min(self.target, self.sp + step)
-            else:
-                self.sp = max(self.target, self.sp - step)
+            self.ramp_setpoint(now, step)
         else:
             self.sp = max(self.h_ground, self.sp - step)
             if self.cut_rate is None and self.h < self.h_ground + LAND_CUT_H:
@@ -537,7 +553,7 @@ class PIDControllerNode(Node):
             and self.xy_mode != "off"
             and self.h is not None
             and self.h > XY_H_MIN
-            and (self.xy_auto or abs(self.sp - self.target) < SP_EPS)
+            and (self.xy_auto or self.climbed)
         )
         fresh = self.v is not None and now - self.v_t < FLOW_STALE
         if not ready or not fresh:

@@ -64,6 +64,7 @@ class Sim:
         self.hist = [0.0]
         self.pin = None
         self.lost = False
+        self.flow = False
         self.n.state = NS(armed=False, mode="STABILIZED", system_status=3)
 
     def feed(self) -> None:
@@ -71,6 +72,8 @@ class Sim:
         if not self.lost:
             self.n.on_alt(NS(range=self.hist[max(0, len(self.hist) - 34)]))
         self.n.hb_t = self.clock[0]
+        if self.flow:
+            self.n.v, self.n.v_t = (0.0, 0.0), self.clock[0]
 
     def ready(self) -> tuple[bool, str]:
         """Arm in OFFBOARD and take off."""
@@ -326,3 +329,146 @@ def test_battery(sim) -> None:  # noqa: ANN001
     s.n.vbat = 13.0
     s.step(2.0)
     assert s.n.phase == "fly"
+
+
+def test_nudge_guards(sim) -> None:  # noqa: ANN001
+    """Nudges only in the air, after the climb, one at a time."""
+    s = sim()
+    s.flow = True
+    s.step(2.0)
+    assert not s.n.act("nudge_forward")[0], "on the floor"
+    ok, text = s.ready()
+    assert ok
+    assert text.endswith(" s"), text
+    assert not s.n.act("nudge_forward")[0], "still climbing"
+    s.step(10.0)
+    assert s.n.act("nudge_forward")[0]
+    assert not s.n.act("nudge_up")[0], "busy"
+    s.step(H.NUDGE_T + H.NUDGE_SETTLE + 0.1)
+    assert s.n.act("nudge_left")[0]
+
+
+def test_nudge_speed_pulse(sim) -> None:  # noqa: ANN001
+    """The speed target is a 15 cm pulse in the pressed direction."""
+    s = sim()
+    s.flow = True
+    s.ready()
+    s.step(10.0)
+    s.n.act("nudge_right")
+    t0, dist = s.clock[0], 0.0
+    for i in range(int(H.NUDGE_T * H.RATE) + 5):
+        vx, vy = s.n.nudge_speed(t0 + i / H.RATE)
+        assert vx == 0.0
+        assert vy <= 0.0
+        assert abs(vy) <= H.NUDGE_V
+        dist += -vy / H.RATE
+    assert dist == pytest.approx(0.15, abs=0.01)
+    assert s.n.nudge is None
+
+
+def test_nudge_freezes_integrators(sim) -> None:  # noqa: ANN001
+    """The velocity integrators do not learn during a nudge."""
+    s = sim()
+    s.flow = True
+    s.ready()
+    s.step(10.0)
+    s.n.ix = 0.1
+    s.n.act("nudge_forward")
+    for _ in range(20):
+        s.n.on_flow(NS(twist=NS(twist=NS(linear=NS(x=0.0, y=0.0)))))
+        s.step(0.05)
+    assert s.n.ix == 0.1
+
+
+def test_nudge_height_limits(sim) -> None:  # noqa: ANN001
+    """Height nudges move 10 cm, stay in 0.4-0.7 m, reset at takeoff."""
+    s = sim()
+    s.flow = True
+    s.ready()
+    s.step(10.0)
+    wait = H.NUDGE_DH / H.CLIMB_RATE + H.NUDGE_SETTLE + 0.1
+    assert s.n.act("nudge_up")[0]
+    assert s.n.target == pytest.approx(0.7)
+    s.step(wait)
+    ok, text = s.n.act("nudge_up")
+    assert not ok
+    assert text.startswith("top")
+    s.step(4.0)
+    assert abs(s.z - 0.7) < 0.03, f"z {s.z:.3f}"
+    for _ in range(3):
+        assert s.n.act("nudge_down")[0]
+        s.step(wait)
+    ok, text = s.n.act("nudge_down")
+    assert not ok
+    assert text.startswith("bottom")
+    s.n.act("land")
+    s.step(15.0)
+    s.n.act("takeoff")
+    assert s.n.target == s.n.hover
+
+
+def test_land_cancels_nudge(sim) -> None:  # noqa: ANN001
+    """LAND during a nudge drops the speed target."""
+    s = sim()
+    s.flow = True
+    s.ready()
+    s.step(10.0)
+    s.n.act("nudge_back")
+    s.step(0.3)
+    s.n.act("land")
+    assert s.n.nudge_speed(s.clock[0]) == (0.0, 0.0)
+
+
+def test_nudge_needs_fresh_flow(sim) -> None:  # noqa: ANN001
+    """A sideways nudge is refused without a fresh flow speed."""
+    s = sim()
+    s.flow = True
+    s.ready()
+    s.step(10.0)
+    s.flow = False
+    s.step(H.FLOW_STALE + 0.1)
+    ok, text = s.n.act("nudge_left")
+    assert not ok
+    assert text.startswith("no flow")
+    assert s.n.act("nudge_up")[0], "height nudges need no flow"
+
+
+def test_nudge_waits_for_slow_ramp(sim) -> None:  # noqa: ANN001
+    """With a late loop, a nudge waits until the setpoint has arrived."""
+    s = sim()
+    s.flow = True
+    s.ready()
+    s.step(10.0)
+    assert s.n.act("nudge_up")[0]
+    s.n.sp = s.n.target - 0.05
+    s.clock[0] += H.NUDGE_DH / H.CLIMB_RATE + H.NUDGE_SETTLE + 1.0
+    ok, text = s.n.act("nudge_down")
+    assert not ok
+    assert text.startswith("busy: still moving")
+
+
+def test_height_nudge_keeps_xy_without_xy_auto(sim) -> None:  # noqa: ANN001
+    """With xy_at_takeoff off, a height nudge does not drop XY control."""
+    s = sim()
+    s.flow = True
+    s.n.xy_auto = False
+    s.ready()
+    s.step(10.0)
+    assert s.n.act("xy_on")[0]
+    s.step(1.0)
+    assert s.n.alpha == 1.0
+    assert s.n.act("nudge_up")[0]
+    s.step(0.5)
+    assert s.n.alpha == 1.0
+
+
+def test_nudge_up_stays_under_max_height(sim) -> None:  # noqa: ANN001
+    """UP stops 10 cm under max_height when that is below 0.7 m."""
+    s = sim()
+    s.flow = True
+    s.n.h_max = 0.75
+    s.ready()
+    s.step(10.0)
+    ok, text = s.n.act("nudge_up")
+    assert not ok
+    assert text.startswith("top")

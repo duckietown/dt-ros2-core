@@ -65,7 +65,7 @@ class JoyMapperNode(Node):
         emergency_stop (:obj:`duckietown_msgs/BoolStamped`): Emergency stop signal
     """
 
-    def __init__(self, node_name='joy_mapper'):
+    def __init__(self, node_name='joy_mapper_node'):
         # Initialize the ROS 2 node
         super().__init__(node_name)
 
@@ -180,7 +180,7 @@ class JoyMapperNode(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = JoyMapperNode('joy_mapper')
+    node = JoyMapperNode('joy_mapper_node')
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

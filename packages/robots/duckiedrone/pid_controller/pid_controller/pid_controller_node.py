@@ -59,6 +59,9 @@ ROS parameters:
     xy_at_takeoff: switch velocity control on at takeoff.
     land_voltage [V]: lands when the battery stays under it in flight;
         0 = off.
+    use_sim_time: run the loop and every timeout on /clock, the
+        simulator's clock (virtual Duckiedrone, from sim_clock_node).
+        Message ages and setpoint stamps stay on the computer's clock.
 """
 
 import math
@@ -68,6 +71,7 @@ import rclpy
 from geometry_msgs.msg import PoseStamped, TwistWithCovarianceStamped
 from mavros_msgs.msg import ManualControl, State, Thrust
 from mavros_msgs.srv import CommandBool, CommandLong, SetMode
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
@@ -163,6 +167,8 @@ class PIDControllerNode(Node):
         self.freeze_err = param("xy_freeze_error", 0.20).value
         self.xy_auto = param("xy_at_takeoff", True).value
         self.land_v = param("land_voltage", 0.0).value
+        self.sim = self.get_parameter("use_sim_time").value
+        self.wall = Clock(clock_type=ClockType.SYSTEM_TIME)
 
         self.phase = "idle"
         self.state = State()
@@ -194,7 +200,7 @@ class PIDControllerNode(Node):
         self.nudge = None
         self.nudge_until = 0.0
         self.climbed = False
-        self.t0 = time.monotonic()
+        self.t0 = self.now()
 
         sensor = qos_profile_sensor_data
         self.pub_att = self.create_publisher(PoseStamped, "~/attitude", 10)
@@ -244,6 +250,12 @@ class PIDControllerNode(Node):
             f"freeze {self.freeze_err} m/s, land at {self.land_v} V",
         )
 
+    def now(self) -> float:
+        """Controller time [s]: /clock with use_sim_time, else monotonic."""
+        if self.sim:
+            return self.get_clock().now().nanoseconds * 1e-9
+        return time.monotonic()
+
     # ---- inputs
 
     def on_state(self, m: State) -> None:
@@ -257,29 +269,32 @@ class PIDControllerNode(Node):
 
     def age(self, m: Range | TwistWithCovarianceStamped) -> float:
         """Seconds since the message was measured, from its stamp."""
-        dt = self.get_clock().now() - Time.from_msg(m.header.stamp)
-        return max(0.0, dt.nanoseconds * 1e-9)
+        stamp = Time.from_msg(
+            m.header.stamp,
+            clock_type=ClockType.SYSTEM_TIME,
+        )
+        return max(0.0, (self.wall.now() - stamp).nanoseconds * 1e-9)
 
     def on_alt(self, m: Range) -> None:
         """Keep the height, unless it is already older than H_STALE."""
         age = self.age(m)
         if math.isfinite(m.range) and age < H_STALE:
-            self.h, self.h_t = m.range, time.monotonic() - age
+            self.h, self.h_t = m.range, self.now() - age
 
     def on_flow(self, m: TwistWithCovarianceStamped) -> None:
         """Keep the velocity [m/s], body forward and left, if fresh."""
         v = (m.twist.twist.linear.x, m.twist.twist.linear.y)
         age = self.age(m)
         if math.isfinite(v[0]) and math.isfinite(v[1]) and age < FLOW_STALE:
-            self.v, self.v_t = v, time.monotonic() - age
+            self.v, self.v_t = v, self.now() - age
 
     def on_hb(self, _: Empty) -> None:
         """Note a flow heartbeat."""
-        self.hb_t = time.monotonic()
+        self.hb_t = self.now()
 
     def on_link(self, _: Empty) -> None:
         """Note a link message."""
-        self.link_t = time.monotonic()
+        self.link_t = self.now()
 
     def on_battery(self, m: BatteryState) -> None:
         """Keep the battery voltage [V]."""
@@ -287,9 +302,7 @@ class PIDControllerNode(Node):
 
     def flow_alive(self) -> bool:
         """Whether the flow node sends heartbeats."""
-        return (
-            self.hb_t is not None and time.monotonic() - self.hb_t < HB_STALE
-        )
+        return self.hb_t is not None and self.now() - self.hb_t < HB_STALE
 
     # ---- actions
 
@@ -327,7 +340,7 @@ class PIDControllerNode(Node):
                     False,
                     f"already {self.phase}: takeoff only from the ground",
                 )
-            if self.h_t is None or time.monotonic() - self.h_t > H_STALE:
+            if self.h_t is None or self.now() - self.h_t > H_STALE:
                 return False, "no fresh height"
             if self.h > TAKEOFF_H_MAX:
                 return (
@@ -347,16 +360,14 @@ class PIDControllerNode(Node):
             )
             self.phase, self.target = "fly", self.hover
             self.nudge, self.climbed = None, False
-            self.nudge_until = (
-                time.monotonic() + (self.target - self.h) / CLIMB_RATE
-            )
+            self.nudge_until = self.now() + (self.target - self.h) / CLIMB_RATE
             if self.xy_auto:
                 self.act("xy_on")
             xy = ", xy on" if self.xy_auto else ""
-            t = self.nudge_until - time.monotonic() + NUDGE_SETTLE
+            t = self.nudge_until - self.now() + NUDGE_SETTLE
             return True, f"climbing to {self.target} m{xy}, {t:.1f} s"
         if a == "land":
-            now = time.monotonic()
+            now = self.now()
             h_ok = self.h_t is not None and now - self.h_t < H_STALE
             if self.phase == "failsafe" and not h_ok:
                 return False, "height lost: failsafe descent continues"
@@ -405,7 +416,7 @@ class PIDControllerNode(Node):
 
     def start_nudge(self, d: str) -> tuple[bool, str]:  # noqa: PLR0911
         """Start one nudge; return whether it was accepted and why."""
-        now = time.monotonic()
+        now = self.now()
         if self.phase != "fly":
             return False, "not hovering: nudge only in the air"
         if abs(self.sp - self.target) > SP_EPS:
@@ -450,7 +461,7 @@ class PIDControllerNode(Node):
 
     def loop(self) -> None:
         """Check the failsafes, then compute and send one command."""
-        now = time.monotonic()
+        now = self.now()
         h_ok = self.h_t is not None and now - self.h_t < H_STALE
         fc_away = (
             self.state.mode != "OFFBOARD"
@@ -602,7 +613,7 @@ class PIDControllerNode(Node):
 
     def publish(self, roll: float, pitch: float) -> None:
         """Send the attitude, thrust and a neutral manual control."""
-        stamp = self.get_clock().now().to_msg()
+        stamp = self.wall.now().to_msg()
         a = PoseStamped()
         a.header.stamp, a.header.frame_id = stamp, "map"
         yaw = self.yaw_hold if self.yaw_hold is not None else rpy(self.q)[2]

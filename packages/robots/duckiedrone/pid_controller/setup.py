@@ -32,6 +32,7 @@ setup(
     entry_points={
         "console_scripts": [
             "pid_controller_node = pid_controller.pid_controller_node:main",
+            "sim_clock_node = pid_controller.sim_clock_node:main",
         ],
     },
 )

@@ -13,6 +13,7 @@ from launch_ros.actions import Node
 
 def generate_launch_description() -> LaunchDescription:
     """Generate the launch description for the controller node."""
+    virtual = os.environ.get("ROBOT_HARDWARE") == "virtual"
     args = [
         DeclareLaunchArgument(
             "robot_name",
@@ -21,8 +22,8 @@ def generate_launch_description() -> LaunchDescription:
         ),
         DeclareLaunchArgument(
             "use_sim_time",
-            default_value="false",
-            description="Use simulation time",
+            default_value=str(virtual).lower(),
+            description="Use simulation time (default: on a virtual robot)",
         ),
         DeclareLaunchArgument(
             "log_level",
@@ -32,11 +33,7 @@ def generate_launch_description() -> LaunchDescription:
     ]
 
     pkg_dir = Path(get_package_share_directory("pid_controller"))
-    virtual = os.environ.get("ROBOT_HARDWARE") == "virtual"
-    hardware = "virtual" if virtual else "physical"
-    config_file = str(
-        pkg_dir / "config" / f"pid_controller_node_{hardware}.yaml",
-    )
+    config_file = str(pkg_dir / "config" / "pid_controller_node.yaml")
 
     node = Node(
         package="pid_controller",
@@ -72,7 +69,18 @@ def generate_launch_description() -> LaunchDescription:
         sigterm_timeout="15",
     )
 
-    return LaunchDescription([*args, node])
+    # the simulator's clock on /clock, from PX4 (virtual robot only)
+    clock = Node(
+        package="pid_controller",
+        executable="sim_clock_node",
+        name="sim_clock_node",
+        namespace=LaunchConfiguration("robot_name"),
+        remappings=[("~/mavlink", "/uas1/mavlink_source")],
+        output="screen",
+        emulate_tty=True,
+    )
+
+    return LaunchDescription([*args, node, *([clock] if virtual else [])])
 
 
 if __name__ == "__main__":

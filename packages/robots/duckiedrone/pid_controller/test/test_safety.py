@@ -10,6 +10,7 @@ import pytest
 
 for m in (
     "rclpy",
+    "rclpy.clock",
     "rclpy.qos",
     "rclpy.signals",
     "rclpy.time",
@@ -37,6 +38,10 @@ class Node:
     def declare_parameter(self, name: str, value: object) -> NS:
         """Return the default."""
         return NS(value=value)
+
+    def get_parameter(self, name: str) -> NS:
+        """use_sim_time is off."""
+        return NS(value=False)
 
     def __getattr__(self, name: str) -> MagicMock:
         """Any other ROS call."""
@@ -108,6 +113,19 @@ def sim(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
     clock = [1000.0]
     monkeypatch.setattr(H.time, "monotonic", lambda: clock[0])
     return lambda: Sim(clock)
+
+
+def test_sim_time_drives_timeouts(sim) -> None:  # noqa: ANN001
+    """With use_sim_time the height goes stale on /clock, not the wall."""
+    s = sim()
+    s.n.sim = True
+    t = [500.0]
+    s.n.get_clock = lambda: NS(now=lambda: NS(nanoseconds=int(t[0] * 1e9)))
+    s.n.on_alt(NS(range=0.01))
+    s.clock[0] += 10.0
+    assert s.n.now() - s.n.h_t < H.H_STALE
+    t[0] += 1.0
+    assert s.n.now() - s.n.h_t > H.H_STALE
 
 
 def test_takeoff_guards(sim) -> None:  # noqa: ANN001

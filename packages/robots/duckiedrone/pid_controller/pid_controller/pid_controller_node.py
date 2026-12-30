@@ -65,7 +65,9 @@ ROS parameters:
 """
 
 import math
+import signal
 import time
+from threading import Event
 
 import rclpy
 from geometry_msgs.msg import PoseStamped, TwistWithCovarianceStamped
@@ -103,6 +105,8 @@ FREEZE_HOLD = 2.0  # [s]
 D_TAU = 0.1  # low-pass time constant of the velocity D term [s]
 SP_EPS = 1e-6  # setpoint reached [m]
 KILL = (400, 21196.0)  # MAV_CMD_COMPONENT_ARM_DISARM, force
+EXIT_LAND = 12.0  # longest landing on exit, controller time [s]
+EXIT_WAIT = 30.0  # same in computer time, for a slow simulator [s]
 NUDGE_V = 0.10  # top speed of a sideways nudge [m/s]
 NUDGE_RAMP = 0.5  # [s]
 NUDGE_CRUISE = 1.0  # [s]
@@ -639,16 +643,18 @@ class PIDControllerNode(Node):
 
 
 def land_before_exit(node: PIDControllerNode) -> None:
-    """Land before exiting when in flight (up to 12 s)."""
+    """Land before exiting when in flight (up to EXIT_LAND)."""
     if node.phase not in ("fly", "land", "failsafe"):
         return
     node.get_logger().warn("exit while flying: landing first")
     node.act("land")
-    t_end = time.monotonic() + 12.0
+    t_end = node.now() + EXIT_LAND
+    wall_end = time.monotonic() + EXIT_WAIT
     while (
         rclpy.ok()
         and node.phase in ("land", "failsafe")
-        and time.monotonic() < t_end
+        and node.now() < t_end
+        and time.monotonic() < wall_end
     ):
         rclpy.spin_once(node, timeout_sec=0.05)
 
@@ -668,15 +674,20 @@ def main(args: list[str] | None = None) -> None:
     """Run the controller; on exit land first, then force-disarm."""
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = PIDControllerNode()
+    stop = Event()
+
+    def on_sigint(*_: object) -> None:
+        # only a flag: an interrupt inside a callback can block the node
+        stop.set()
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    signal.signal(signal.SIGINT, on_sigint)
     try:
-        try:
-            while rclpy.ok():
-                rclpy.spin_once(node, timeout_sec=0.05)
-        except KeyboardInterrupt:
-            pass
+        while rclpy.ok() and not stop.is_set():
+            rclpy.spin_once(node, timeout_sec=0.05)
         land_before_exit(node)
     except KeyboardInterrupt:
-        pass
+        pass  # second Ctrl+C: do not wait for the landing
     finally:
         kill_on_exit(node)
         t_end = time.monotonic() + 1.0

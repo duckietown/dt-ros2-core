@@ -35,6 +35,9 @@ def generate_launch_description() -> LaunchDescription:
     pkg_dir = Path(get_package_share_directory("pid_controller"))
     config_file = str(pkg_dir / "config" / "pid_controller_node.yaml")
 
+    # time to land on exit; a slow simulator needs longer
+    exit_time = "35" if virtual else "15"
+
     node = Node(
         package="pid_controller",
         executable="pid_controller_node",
@@ -66,7 +69,7 @@ def generate_launch_description() -> LaunchDescription:
         ],
         output="screen",
         emulate_tty=True,
-        sigterm_timeout="15",
+        sigterm_timeout=exit_time,
     )
 
     # the simulator's clock on /clock, from PX4 (virtual robot only)
@@ -78,6 +81,7 @@ def generate_launch_description() -> LaunchDescription:
         remappings=[("~/mavlink", "/uas1/mavlink_source")],
         output="screen",
         emulate_tty=True,
+        sigterm_timeout=exit_time,
     )
 
     return LaunchDescription([*args, node, *([clock] if virtual else [])])

@@ -291,6 +291,27 @@ def test_exit_in_flight_lands(sim, monkeypatch) -> None:  # noqa: ANN001
     assert s.z < 0.01
 
 
+def test_exit_lands_in_slow_simulator(sim, monkeypatch) -> None:  # noqa: ANN001
+    """At 0.44x real time the landing still ends before the exit."""
+    s = sim()
+    s.ready()
+    s.step(10.0)
+    wall = [0.0]
+    s.n.sim = True
+    s.n.get_clock = lambda: NS(now=lambda: NS(nanoseconds=s.clock[0] * 1e9))
+    monkeypatch.setattr(H.time, "monotonic", lambda: wall[0])
+
+    def spin(_: object, timeout_sec: float) -> None:
+        wall[0] += timeout_sec
+        s.step(0.44 * timeout_sec)
+
+    monkeypatch.setattr(H.rclpy, "ok", lambda: True)
+    monkeypatch.setattr(H.rclpy, "spin_once", spin)
+    H.land_before_exit(s.n)
+    assert s.n.phase == "armed", f"still {s.n.phase} at {s.z:.2f} m"
+    assert s.z < 0.02
+
+
 def test_clock_back_goes_idle(sim) -> None:  # noqa: ANN001
     """A clock that jumps back ends the flight and drops old times."""
     s = sim()

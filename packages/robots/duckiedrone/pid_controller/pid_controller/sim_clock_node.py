@@ -6,12 +6,20 @@ MAVLink message raw on ~/mavlink; this node republishes the time as
 /clock, so nodes with use_sim_time follow the simulator at any speed.
 
 A clock that jumps back (simulator restarted) is published as it is.
+
+On Ctrl+C the node goes on until the PID controller is gone, because the
+controller lands before it exits and needs the clock for that.
 """
+
+import signal
+from threading import Event
 
 import rclpy
 from mavros_msgs.msg import Mavlink
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from rosgraph_msgs.msg import Clock
 
 ATTITUDE = 30  # MAVLink message id; time_boot_ms is its first field
@@ -51,15 +59,31 @@ class SimClockNode(Node):
         c.clock.nanosec = rest * 1_000_000
         self.pub.publish(c)
 
+    def controller_runs(self) -> bool:
+        """Whether the PID controller of this robot is still there."""
+        controller = ("pid_controller_node", self.get_namespace())
+        return controller in self.get_node_names_and_namespaces()
+
 
 def main(args: list[str] | None = None) -> None:
-    """Run the node."""
-    rclpy.init(args=args)
+    """Run the node; on Ctrl+C wait for the controller to exit first."""
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = SimClockNode()
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    stop = Event()
+
+    def on_sigint(*_: object) -> None:
+        # only a flag: an interrupt inside a callback can block the node
+        stop.set()
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    signal.signal(signal.SIGINT, on_sigint)
     try:
-        rclpy.spin(node)
+        while not stop.is_set() or node.controller_runs():
+            executor.spin_once(timeout_sec=0.05)
     except KeyboardInterrupt:
-        pass
+        pass  # second Ctrl+C: do not wait for the controller
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

@@ -291,6 +291,21 @@ def test_exit_in_flight_lands(sim, monkeypatch) -> None:  # noqa: ANN001
     assert s.z < 0.01
 
 
+def test_clock_back_goes_idle(sim) -> None:  # noqa: ANN001
+    """A clock that jumps back ends the flight and drops old times."""
+    s = sim()
+    s.flow = True
+    s.ready()
+    s.step(10.0)
+    assert s.n.act("nudge_left")[0]
+    s.clock[0] = 1.5
+    s.n.loop()
+    assert s.n.phase == "idle"
+    assert s.n.thr == 0.0
+    assert s.n.nudge_speed(s.clock[0]) == (0.0, 0.0)
+    assert s.n.h_t is None
+
+
 def test_exit_leaves_px4_takeover_alone(sim) -> None:  # noqa: ANN001
     """On exit, force-disarm only while PX4 is in OFFBOARD."""
     s = sim()

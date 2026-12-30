@@ -5,7 +5,7 @@ ATTITUDE messages carry that time (time_boot_ms). MAVROS forwards every
 MAVLink message raw on ~/mavlink; this node republishes the time as
 /clock, so nodes with use_sim_time follow the simulator at any speed.
 
-A clock that jumps back (PX4 restarted) is published as it is.
+A clock that jumps back (simulator restarted) is published as it is.
 """
 
 import rclpy

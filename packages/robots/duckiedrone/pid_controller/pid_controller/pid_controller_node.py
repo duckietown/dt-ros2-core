@@ -200,7 +200,7 @@ class PIDControllerNode(Node):
         self.nudge = None
         self.nudge_until = 0.0
         self.climbed = False
-        self.t0 = self.now()
+        self.t0 = self.t_loop = self.now()
 
         sensor = qos_profile_sensor_data
         self.pub_att = self.create_publisher(PoseStamped, "~/attitude", 10)
@@ -299,6 +299,13 @@ class PIDControllerNode(Node):
     def on_battery(self, m: BatteryState) -> None:
         """Keep the battery voltage [V]."""
         self.vbat = m.voltage
+
+    def clock_back(self, now: float) -> None:
+        """Go idle and drop all older times: the simulator restarted."""
+        self.get_logger().warn("clock went back: simulator restarted, idle")
+        self.phase, self.xy_mode, self.nudge = "idle", "off", None
+        self.h_t = self.v = self.hb_t = self.link_t = None
+        self.t0 = now
 
     def flow_alive(self) -> bool:
         """Whether the flow node sends heartbeats."""
@@ -462,6 +469,9 @@ class PIDControllerNode(Node):
     def loop(self) -> None:
         """Check the failsafes, then compute and send one command."""
         now = self.now()
+        if now < self.t_loop:
+            self.clock_back(now)
+        self.t_loop = now
         h_ok = self.h_t is not None and now - self.h_t < H_STALE
         fc_away = (
             self.state.mode != "OFFBOARD"

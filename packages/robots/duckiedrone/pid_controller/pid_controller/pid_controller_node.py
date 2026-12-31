@@ -59,15 +59,21 @@ ROS parameters:
     xy_at_takeoff: switch velocity control on at takeoff.
     land_voltage [V]: lands when the battery stays under it in flight;
         0 = off.
+    use_sim_time: run the loop and every timeout on /clock, the
+        simulator's clock (virtual Duckiedrone, from sim_clock_node).
+        Message ages and setpoint stamps stay on the computer's clock.
 """
 
 import math
+import signal
 import time
+from threading import Event
 
 import rclpy
 from geometry_msgs.msg import PoseStamped, TwistWithCovarianceStamped
 from mavros_msgs.msg import ManualControl, State, Thrust
 from mavros_msgs.srv import CommandBool, CommandLong, SetMode
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
@@ -99,6 +105,8 @@ FREEZE_HOLD = 2.0  # [s]
 D_TAU = 0.1  # low-pass time constant of the velocity D term [s]
 SP_EPS = 1e-6  # setpoint reached [m]
 KILL = (400, 21196.0)  # MAV_CMD_COMPONENT_ARM_DISARM, force
+EXIT_LAND = 12.0  # longest landing on exit, controller time [s]
+EXIT_WAIT = 30.0  # same in computer time, for a slow simulator [s]
 NUDGE_V = 0.10  # top speed of a sideways nudge [m/s]
 NUDGE_RAMP = 0.5  # [s]
 NUDGE_CRUISE = 1.0  # [s]
@@ -163,6 +171,8 @@ class PIDControllerNode(Node):
         self.freeze_err = param("xy_freeze_error", 0.20).value
         self.xy_auto = param("xy_at_takeoff", True).value
         self.land_v = param("land_voltage", 0.0).value
+        self.sim = self.get_parameter("use_sim_time").value
+        self.wall = Clock(clock_type=ClockType.SYSTEM_TIME)
 
         self.phase = "idle"
         self.state = State()
@@ -194,7 +204,7 @@ class PIDControllerNode(Node):
         self.nudge = None
         self.nudge_until = 0.0
         self.climbed = False
-        self.t0 = time.monotonic()
+        self.t0 = self.t_loop = self.now()
 
         sensor = qos_profile_sensor_data
         self.pub_att = self.create_publisher(PoseStamped, "~/attitude", 10)
@@ -244,6 +254,12 @@ class PIDControllerNode(Node):
             f"freeze {self.freeze_err} m/s, land at {self.land_v} V",
         )
 
+    def now(self) -> float:
+        """Controller time [s]: /clock with use_sim_time, else monotonic."""
+        if self.sim:
+            return self.get_clock().now().nanoseconds * 1e-9
+        return time.monotonic()
+
     # ---- inputs
 
     def on_state(self, m: State) -> None:
@@ -257,39 +273,47 @@ class PIDControllerNode(Node):
 
     def age(self, m: Range | TwistWithCovarianceStamped) -> float:
         """Seconds since the message was measured, from its stamp."""
-        dt = self.get_clock().now() - Time.from_msg(m.header.stamp)
-        return max(0.0, dt.nanoseconds * 1e-9)
+        stamp = Time.from_msg(
+            m.header.stamp,
+            clock_type=ClockType.SYSTEM_TIME,
+        )
+        return max(0.0, (self.wall.now() - stamp).nanoseconds * 1e-9)
 
     def on_alt(self, m: Range) -> None:
         """Keep the height, unless it is already older than H_STALE."""
         age = self.age(m)
         if math.isfinite(m.range) and age < H_STALE:
-            self.h, self.h_t = m.range, time.monotonic() - age
+            self.h, self.h_t = m.range, self.now() - age
 
     def on_flow(self, m: TwistWithCovarianceStamped) -> None:
         """Keep the velocity [m/s], body forward and left, if fresh."""
         v = (m.twist.twist.linear.x, m.twist.twist.linear.y)
         age = self.age(m)
         if math.isfinite(v[0]) and math.isfinite(v[1]) and age < FLOW_STALE:
-            self.v, self.v_t = v, time.monotonic() - age
+            self.v, self.v_t = v, self.now() - age
 
     def on_hb(self, _: Empty) -> None:
         """Note a flow heartbeat."""
-        self.hb_t = time.monotonic()
+        self.hb_t = self.now()
 
     def on_link(self, _: Empty) -> None:
         """Note a link message."""
-        self.link_t = time.monotonic()
+        self.link_t = self.now()
 
     def on_battery(self, m: BatteryState) -> None:
         """Keep the battery voltage [V]."""
         self.vbat = m.voltage
 
+    def clock_back(self, now: float) -> None:
+        """Go idle and drop all older times: the simulator restarted."""
+        self.get_logger().warn("clock went back: simulator restarted, idle")
+        self.phase, self.xy_mode, self.nudge = "idle", "off", None
+        self.h_t = self.v = self.hb_t = self.link_t = None
+        self.t0 = now
+
     def flow_alive(self) -> bool:
         """Whether the flow node sends heartbeats."""
-        return (
-            self.hb_t is not None and time.monotonic() - self.hb_t < HB_STALE
-        )
+        return self.hb_t is not None and self.now() - self.hb_t < HB_STALE
 
     # ---- actions
 
@@ -327,7 +351,7 @@ class PIDControllerNode(Node):
                     False,
                     f"already {self.phase}: takeoff only from the ground",
                 )
-            if self.h_t is None or time.monotonic() - self.h_t > H_STALE:
+            if self.h_t is None or self.now() - self.h_t > H_STALE:
                 return False, "no fresh height"
             if self.h > TAKEOFF_H_MAX:
                 return (
@@ -347,16 +371,14 @@ class PIDControllerNode(Node):
             )
             self.phase, self.target = "fly", self.hover
             self.nudge, self.climbed = None, False
-            self.nudge_until = (
-                time.monotonic() + (self.target - self.h) / CLIMB_RATE
-            )
+            self.nudge_until = self.now() + (self.target - self.h) / CLIMB_RATE
             if self.xy_auto:
                 self.act("xy_on")
             xy = ", xy on" if self.xy_auto else ""
-            t = self.nudge_until - time.monotonic() + NUDGE_SETTLE
+            t = self.nudge_until - self.now() + NUDGE_SETTLE
             return True, f"climbing to {self.target} m{xy}, {t:.1f} s"
         if a == "land":
-            now = time.monotonic()
+            now = self.now()
             h_ok = self.h_t is not None and now - self.h_t < H_STALE
             if self.phase == "failsafe" and not h_ok:
                 return False, "height lost: failsafe descent continues"
@@ -405,7 +427,7 @@ class PIDControllerNode(Node):
 
     def start_nudge(self, d: str) -> tuple[bool, str]:  # noqa: PLR0911
         """Start one nudge; return whether it was accepted and why."""
-        now = time.monotonic()
+        now = self.now()
         if self.phase != "fly":
             return False, "not hovering: nudge only in the air"
         if abs(self.sp - self.target) > SP_EPS:
@@ -450,7 +472,10 @@ class PIDControllerNode(Node):
 
     def loop(self) -> None:
         """Check the failsafes, then compute and send one command."""
-        now = time.monotonic()
+        now = self.now()
+        if now < self.t_loop:
+            self.clock_back(now)
+        self.t_loop = now
         h_ok = self.h_t is not None and now - self.h_t < H_STALE
         fc_away = (
             self.state.mode != "OFFBOARD"
@@ -602,7 +627,7 @@ class PIDControllerNode(Node):
 
     def publish(self, roll: float, pitch: float) -> None:
         """Send the attitude, thrust and a neutral manual control."""
-        stamp = self.get_clock().now().to_msg()
+        stamp = self.wall.now().to_msg()
         a = PoseStamped()
         a.header.stamp, a.header.frame_id = stamp, "map"
         yaw = self.yaw_hold if self.yaw_hold is not None else rpy(self.q)[2]
@@ -618,16 +643,18 @@ class PIDControllerNode(Node):
 
 
 def land_before_exit(node: PIDControllerNode) -> None:
-    """Land before exiting when in flight (up to 12 s)."""
+    """Land before exiting when in flight (up to EXIT_LAND)."""
     if node.phase not in ("fly", "land", "failsafe"):
         return
     node.get_logger().warn("exit while flying: landing first")
     node.act("land")
-    t_end = time.monotonic() + 12.0
+    t_end = node.now() + EXIT_LAND
+    wall_end = time.monotonic() + EXIT_WAIT
     while (
         rclpy.ok()
         and node.phase in ("land", "failsafe")
-        and time.monotonic() < t_end
+        and node.now() < t_end
+        and time.monotonic() < wall_end
     ):
         rclpy.spin_once(node, timeout_sec=0.05)
 
@@ -647,15 +674,20 @@ def main(args: list[str] | None = None) -> None:
     """Run the controller; on exit land first, then force-disarm."""
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = PIDControllerNode()
+    stop = Event()
+
+    def on_sigint(*_: object) -> None:
+        # only a flag: an interrupt inside a callback can block the node
+        stop.set()
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    signal.signal(signal.SIGINT, on_sigint)
     try:
-        try:
-            while rclpy.ok():
-                rclpy.spin_once(node, timeout_sec=0.05)
-        except KeyboardInterrupt:
-            pass
+        while rclpy.ok() and not stop.is_set():
+            rclpy.spin_once(node, timeout_sec=0.05)
         land_before_exit(node)
     except KeyboardInterrupt:
-        pass
+        pass  # second Ctrl+C: do not wait for the landing
     finally:
         kill_on_exit(node)
         t_end = time.monotonic() + 1.0

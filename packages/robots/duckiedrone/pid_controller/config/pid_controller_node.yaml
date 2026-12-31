@@ -1,4 +1,5 @@
-# Physical Duckiedrone values, flown on 2026-11-11 (60 cm demo) and 2026-11-19.
+# Duckiedrone values, flown on 2026-11-11 (60 cm demo) and 2026-11-19.
+# The virtual Duckiedrone uses them too: it runs on the simulator's clock.
 /**:
   ros__parameters:
     hover_height: 0.6
